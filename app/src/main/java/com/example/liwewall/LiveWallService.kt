@@ -1,55 +1,61 @@
 package com.example.livewall
 
-import android.graphics.Paint
-import android.graphics.RuntimeShader
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
+import android.graphics.Shader
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.view.Choreographer
-import android.view.MotionEvent
 import android.view.SurfaceHolder
 
-private const val SRC = """
-uniform float2 res;
-uniform float time;
-uniform float2 touch;
-uniform float press;
-uniform float zoom;
-uniform float scroll;
-
-half4 main(float2 fc) {
-    float2 uv = fc / res;
-    uv = (uv - 0.5) * (1.0 - zoom * 0.3) + 0.5;
-    uv.x += (scroll - 0.5) * 0.1;
-    float2 d = uv - touch / res;
-    d.x *= res.x / res.y;
-    float r = length(d);
-    float wave = sin(r * 30.0 - time * 4.0) * exp(-r * 5.0) * press;
-    uv += normalize(d + 0.0001) * wave * 0.02;
-    float t = time * 0.3;
-    float3 col = 0.5 + 0.5 * cos(t + uv.xyx * 3.0 + float3(0.0, 2.0, 4.0));
-    col += float3(0.4, 0.6, 1.0) * exp(-r * 6.0) * (0.3 + press);
-    return half4(half3(col * 0.8), 1.0);
-}
-"""
+// ---- AYARLAR ----
+private const val LOCK_SCALE = 1.10f      // kilit ekranında duruş yakınlığı
+private const val PUSH_SCALE = 1.7f       // açılırken maksimum yakınlaşma
+private const val MAX_BLUR = 28f          // açılırken maksimum bulanıklık
+private const val PUSH_MS = 380f          // yakınlaşma süresi
+private const val BACK_MS = 600f          // ana ekrana geri oturma süresi
+private const val BASE_SMOOTH = 0.15f     // kilit <-> ana ekran yumuşatma
 
 class LiveWallService : WallpaperService() {
     override fun onCreateEngine(): Engine = E()
 
     inner class E : Engine() {
-        private val shader = RuntimeShader(SRC)
-        private val paint = Paint()
         private val choreo = Choreographer.getInstance()
-        private val t0 = SystemClock.uptimeMillis()
+        private val node = RenderNode("wall")
+        private var bmp: Bitmap? = null
         private var visible = false
-        private var w = 1f
-        private var h = 1f
-        private var tx = 0f
-        private var ty = 0f
-        private var press = 0f
-        private var pressT = 0f
-        private var zoom = 0f
-        private var zoomT = 0f
-        private var scroll = 0.5f
+        private var w = 1
+        private var h = 1
+        private var base = LOCK_SCALE
+        private var baseT = LOCK_SCALE
+        private var animStart = -1L
+        private var zoomExt = 0f
+        private var lastScale = -1f
+        private var lastBlur = -1f
+
+        private val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                when (i.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        animStart = -1L
+                        baseT = LOCK_SCALE; base = LOCK_SCALE
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        animStart = SystemClock.uptimeMillis()
+                        baseT = 1f
+                        kick()
+                    }
+                }
+            }
+        }
 
         private val cb = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
@@ -58,55 +64,102 @@ class LiveWallService : WallpaperService() {
             }
         }
 
+        private fun kick() {
+            if (visible) {
+                choreo.removeFrameCallback(cb)
+                choreo.postFrameCallback(cb)
+            }
+        }
+
+        private fun locked(): Boolean {
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            return km.isKeyguardLocked
+        }
+
         override fun onCreate(holder: SurfaceHolder) {
             super.onCreate(holder)
-            setTouchEventsEnabled(true)
+            val o = BitmapFactory.Options().apply { inScaled = false }
+            bmp = BitmapFactory.decodeResource(resources, R.drawable.stock, o)
+            val f = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         }
 
         override fun onSurfaceChanged(holder: SurfaceHolder, f: Int, width: Int, height: Int) {
-            w = width.toFloat(); h = height.toFloat()
-            tx = w / 2; ty = h / 2
+            w = width; h = height; lastScale = -1f
         }
 
         override fun onVisibilityChanged(v: Boolean) {
             visible = v
             choreo.removeFrameCallback(cb)
-            if (v) choreo.postFrameCallback(cb)
-        }
-
-        override fun onTouchEvent(e: MotionEvent) {
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                    tx = e.x; ty = e.y; pressT = 1f
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pressT = 0f
+            if (v) {
+                baseT = if (locked()) LOCK_SCALE else 1f
+                if (animStart < 0) base = baseT
+                lastScale = -1f
+                choreo.postFrameCallback(cb)
             }
         }
 
-        override fun onZoomChanged(z: Float) { zoomT = z }
-
-        override fun onOffsetsChanged(xo: Float, yo: Float, xs: Float, ys: Float, xp: Int, yp: Int) {
-            scroll = xo
-        }
+        // Samsung gönderirse yedek olarak kullanılır
+        override fun onZoomChanged(z: Float) { zoomExt = z.coerceIn(0f, 1f) }
 
         override fun onDestroy() {
             choreo.removeFrameCallback(cb)
+            try { unregisterReceiver(receiver) } catch (_: Exception) {}
+            bmp?.recycle()
             super.onDestroy()
         }
 
         private fun draw() {
-            press += (pressT - press) * 0.12f
-            zoom += (zoomT - zoom) * 0.15f
-            shader.setFloatUniform("res", w, h)
-            shader.setFloatUniform("time", (SystemClock.uptimeMillis() - t0) / 1000f)
-            shader.setFloatUniform("touch", tx, ty)
-            shader.setFloatUniform("press", press)
-            shader.setFloatUniform("zoom", zoom)
-            shader.setFloatUniform("scroll", scroll)
-            paint.shader = shader
+            val b = bmp ?: return
+            base += (baseT - base) * BASE_SMOOTH
+
+            var scale = base
+            var blur = 0f
+
+            if (animStart >= 0) {
+                val t = (SystemClock.uptimeMillis() - animStart).toFloat()
+                if (t < PUSH_MS) {
+                    val p = t / PUSH_MS
+                    val e = p * p
+                    scale = 1f + (PUSH_SCALE - 1f) * e
+                    blur = MAX_BLUR * e
+                } else if (t < PUSH_MS + BACK_MS) {
+                    val p = (t - PUSH_MS) / BACK_MS
+                    val e = 1f - (1f - p) * (1f - p) * (1f - p)
+                    scale = PUSH_SCALE + (1f - PUSH_SCALE) * e
+                    blur = MAX_BLUR * (1f - e)
+                } else {
+                    animStart = -1L
+                    base = 1f
+                    scale = 1f
+                }
+            } else if (zoomExt > 0.01f) {
+                scale = base + (PUSH_SCALE - base) * zoomExt * 0.5f
+                blur = MAX_BLUR * zoomExt * 0.5f
+            }
+
+            if (scale == lastScale && blur == lastBlur) return
+            lastScale = scale; lastBlur = blur
+
+            node.setPosition(0, 0, w, h)
+            val rc = node.beginRecording()
+            val fit = maxOf(w / b.width.toFloat(), h / b.height.toFloat())
+            val m = Matrix()
+            m.postScale(fit, fit)
+            m.postTranslate((w - b.width * fit) / 2f, (h - b.height * fit) / 2f)
+            m.postScale(scale, scale, w / 2f, h / 2f)
+            rc.drawBitmap(b, m, null)
+            node.endRecording()
+            node.setRenderEffect(
+                if (blur > 0.5f) RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP) else null
+            )
+
             val c = surfaceHolder.lockHardwareCanvas() ?: return
             try {
-                c.drawRect(0f, 0f, w, h, paint)
+                c.drawRenderNode(node)
             } finally {
                 surfaceHolder.unlockCanvasAndPost(c)
             }
